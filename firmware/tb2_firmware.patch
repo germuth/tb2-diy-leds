@@ -1,0 +1,1338 @@
+diff --git a/embedded/libs/esp-web-server/src/esp_web_server.cpp b/embedded/libs/esp-web-server/src/esp_web_server.cpp
+index 374d386798..0ee0dd0d85 100644
+--- a/embedded/libs/esp-web-server/src/esp_web_server.cpp
++++ b/embedded/libs/esp-web-server/src/esp_web_server.cpp
+@@ -793,7 +793,7 @@ void ESPWebServer::handleGetConfig() {
+     doc["backend_path"] = getConfigStringOrDefault("backend_path", DEFAULT_BACKEND_PATH);
+     doc["render_base_url"] = getConfigStringOrDefault("render_base_url", DEFAULT_RENDER_BASE_URL);
+     doc["device_name"] = Config.getString("device_name", "Boardsesh Controller");
+-    doc["brightness"] = Config.getInt("brightness", 128);
++    doc["brightness"] = Config.getInt("brightness", DEFAULT_BRIGHTNESS);
+     doc["display_brightness"] = Config.getInt("disp_br", 128);
+     doc["display_mode"] = Config.getInt("disp_mode", 0);
+     doc["backend_sync_enabled"] = Config.getBool("backend_sync", false);
+diff --git a/embedded/libs/led-controller/src/led_controller.cpp b/embedded/libs/led-controller/src/led_controller.cpp
+index 067ffb2a60..7fb08e110b 100644
+--- a/embedded/libs/led-controller/src/led_controller.cpp
++++ b/embedded/libs/led-controller/src/led_controller.cpp
+@@ -1,30 +1,81 @@
+ #include "led_controller.h"
+ 
++#include <cctype>
++
++#if !defined(NATIVE_BUILD) && defined(ARDUINO)
++#include <freertos/FreeRTOS.h>
++#include <freertos/semphr.h>
++#define LED_CONTROLLER_HAS_MUTEX 1
++#endif
++
+ // LED_CHIPSET / LED_DATA_PIN / LED_COLOR_ORDER are resolved from build flags in
+ // led_controller.h (the single source of truth).
+ 
+ LedController LEDs;
+ 
+-LedController::LedController() : numLeds(0), brightness(128), initialized(false) {
++#ifdef LED_CONTROLLER_HAS_MUTEX
++static SemaphoreHandle_t g_ledMutex = nullptr;
++#endif
++
++LedController::LedController()
++    : numLeds(0),
++      brightness(128),
++      initialized(false),
++      powerModel{{0, 0, 0}, 0, 0, 0},
++      lastEstimatedMilliamps(0),
++      lastAppliedBrightness(128),
++      colorPerm{0, 1, 2},
++      colorOrder{'R', 'G', 'B', '\0'},
++      railIdleTimeoutMs(0),
++      railOn(false),
++      frameLit(false),
++      darkSinceMs(0) {
+     memset(leds, 0, sizeof(leds));
++    memset(out, 0, sizeof(out));
+ }
+ 
+-void LedController::begin(uint16_t count) {
+-    numLeds = min(count, (uint16_t)MAX_LEDS);
++void LedController::lock() {
++#ifdef LED_CONTROLLER_HAS_MUTEX
++    if (!g_ledMutex) {
++        g_ledMutex = xSemaphoreCreateRecursiveMutex();
++    }
++    xSemaphoreTakeRecursive(g_ledMutex, portMAX_DELAY);
++#endif
++}
+ 
++void LedController::unlock() {
++#ifdef LED_CONTROLLER_HAS_MUTEX
++    xSemaphoreGiveRecursive(g_ledMutex);
++#endif
++}
++
++void LedController::setRail(bool on) {
++#ifdef LED_POWER_ENABLE_ACTIVE_LOW
++    const int level = on ? LOW : HIGH;
++#else
++    const int level = on ? HIGH : LOW;
++#endif
+ #ifdef LED_POWER_ENABLE_PIN
+-    // Energize the gated LED output V+ terminal (see led_controller.h).
++    // Energize (or drop) the gated LED output V+ terminal (see led_controller.h).
+     pinMode(LED_POWER_ENABLE_PIN, OUTPUT);
+-    digitalWrite(LED_POWER_ENABLE_PIN, HIGH);
++    digitalWrite(LED_POWER_ENABLE_PIN, level);
+ #endif
+ #ifdef LED_POWER_ENABLE_PIN_2
+     pinMode(LED_POWER_ENABLE_PIN_2, OUTPUT);
+-    digitalWrite(LED_POWER_ENABLE_PIN_2, HIGH);
++    digitalWrite(LED_POWER_ENABLE_PIN_2, level);
+ #endif
++    railOn = on;
++}
++
++void LedController::begin(uint16_t count) {
++    numLeds = min(count, (uint16_t)MAX_LEDS);
++
++    setRail(true);
+ 
+     // FastLED.addLeds requires compile-time constants; chipset, pin, and color
+-    // order are resolved from build flags in led_controller.h.
+-    FastLED.addLeds<LED_CHIPSET, LED_DATA_PIN, LED_COLOR_ORDER>(leds, numLeds);
++    // order are resolved from build flags in led_controller.h. FastLED drives
++    // the wire buffer `out`; callers only ever touch the logical frame `leds`.
++    FastLED.addLeds<LED_CHIPSET, LED_DATA_PIN, LED_COLOR_ORDER>(out, numLeds);
+ 
+     FastLED.setBrightness(brightness);
+ 
+@@ -53,11 +104,62 @@ void LedController::setLeds(const LedCommand* commands, int count) {
+ }
+ 
+ void LedController::clear() {
+-    FastLED.clear();
++    // The logical frame is separate from FastLED's wire buffer; show() copies.
++    memset(leds, 0, sizeof(leds));
+ }
+ 
+ void LedController::show() {
++    lock();
++    showLocked();
++    unlock();
++}
++
++void LedController::showFrame(const LedCommand* commands, int count) {
++    lock();
++    clear();
++    if (commands && count > 0) {
++        setLeds(commands, count);
++    }
++    showLocked();
++    unlock();
++}
++
++void LedController::showLocked() {
++    bool anyLit = false;
++    for (uint16_t i = 0; i < numLeds; i++) {
++        const CRGB& src = leds[i];
++        const uint8_t ch[3] = {src.r, src.g, src.b};
++        // Apply the runtime color order on top of the compile-time
++        // LED_COLOR_ORDER (identity "RGB" = unchanged).
++        out[i].r = ch[colorPerm[0]];
++        out[i].g = ch[colorPerm[1]];
++        out[i].b = ch[colorPerm[2]];
++        if (ch[0] | ch[1] | ch[2]) {
++            anyLit = true;
++        }
++    }
++
++    uint8_t applied = limitBrightness(leds, numLeds, brightness, powerModel);
++    lastAppliedBrightness = applied;
++    lastEstimatedMilliamps = estimateMilliamps(leds, numLeds, applied, powerModel);
++
++#ifdef LED_POWER_ENABLE_PIN
++    if (anyLit && !railOn) {
++        setRail(true);
++        delay(LED_RAIL_SETTLE_MS);
++    }
++#endif
++
++    FastLED.setBrightness(applied);
+     FastLED.show();
++    FastLED.setBrightness(brightness);
++
++    if (anyLit) {
++        frameLit = true;
++    } else if (frameLit || darkSinceMs == 0) {
++        frameLit = false;
++        darkSinceMs = millis();
++    }
+ }
+ 
+ void LedController::setBrightness(uint8_t b) {
+@@ -75,13 +177,162 @@ uint16_t LedController::getNumLeds() {
+ 
+ void LedController::blink(uint8_t r, uint8_t g, uint8_t b, int count, int delayMs) {
+     for (int i = 0; i < count; i++) {
++        lock();
+         for (int j = 0; j < numLeds; j++) {
+             leds[j] = CRGB(r, g, b);
+         }
+-        show();
++        showLocked();
++        unlock();
+         delay(delayMs);
++        lock();
+         clear();
+-        show();
++        showLocked();
++        unlock();
+         delay(delayMs);
+     }
+ }
++
++// --- Power limiting ----------------------------------------------------------
++
++void LedController::setPowerModel(const LedPowerModel& model) {
++    lock();
++    powerModel = model;
++    unlock();
++}
++
++const LedPowerModel& LedController::getPowerModel() const {
++    return powerModel;
++}
++
++uint32_t LedController::getLastEstimatedMilliamps() const {
++    return lastEstimatedMilliamps;
++}
++
++uint8_t LedController::getLastAppliedBrightness() const {
++    return lastAppliedBrightness;
++}
++
++// Sum of (channel value x channel full-on current), in mA * 255.
++static uint64_t litChannelSum(const CRGB* frame, uint16_t count, const LedPowerModel& model) {
++    uint64_t sum = 0;
++    for (uint16_t i = 0; i < count; i++) {
++        sum += (uint32_t)frame[i].r * model.channelMilliamps[0];
++        sum += (uint32_t)frame[i].g * model.channelMilliamps[1];
++        sum += (uint32_t)frame[i].b * model.channelMilliamps[2];
++    }
++    return sum;
++}
++
++static uint32_t fixedMilliamps(uint16_t count, const LedPowerModel& model) {
++    return model.baseMilliamps + ((uint32_t)count * model.idleMicroampsPerLed + 999) / 1000;
++}
++
++uint32_t LedController::estimateMilliamps(const CRGB* frame, uint16_t count, uint8_t brightness,
++                                          const LedPowerModel& model) {
++    uint64_t lit = litChannelSum(frame, count, model);  // mA * 255 at full brightness
++    uint64_t litMilliamps = (lit * brightness + (255u * 255u - 1)) / (255u * 255u);
++    return fixedMilliamps(count, model) + (uint32_t)litMilliamps;
++}
++
++uint8_t LedController::limitBrightness(const CRGB* frame, uint16_t count, uint8_t requested,
++                                       const LedPowerModel& model) {
++    if (model.limitMilliamps == 0 || requested == 0) {
++        return requested;
++    }
++    if (estimateMilliamps(frame, count, requested, model) <= model.limitMilliamps) {
++        return requested;
++    }
++    uint32_t fixed = fixedMilliamps(count, model);
++    if (fixed >= model.limitMilliamps) {
++        return 0;
++    }
++    uint64_t lit = litChannelSum(frame, count, model);
++    if (lit == 0) {
++        return requested;
++    }
++    // Largest b with lit * b / 255^2 <= budget.
++    uint64_t budget = model.limitMilliamps - fixed;
++    uint64_t b = (budget * 255u * 255u) / lit;
++    if (b > requested) {
++        b = requested;
++    }
++    return (uint8_t)b;
++}
++
++// --- Runtime color order -----------------------------------------------------
++
++static int channelIndex(char c) {
++    switch (toupper((unsigned char)c)) {
++        case 'R':
++            return 0;
++        case 'G':
++            return 1;
++        case 'B':
++            return 2;
++        default:
++            return -1;
++    }
++}
++
++bool LedController::isValidColorOrder(const char* order) {
++    if (!order || strlen(order) != 3) {
++        return false;
++    }
++    bool seen[3] = {false, false, false};
++    for (int i = 0; i < 3; i++) {
++        int idx = channelIndex(order[i]);
++        if (idx < 0 || seen[idx]) {
++            return false;
++        }
++        seen[idx] = true;
++    }
++    return true;
++}
++
++bool LedController::setColorOrder(const char* order) {
++    if (!isValidColorOrder(order)) {
++        return false;
++    }
++    lock();
++    for (int i = 0; i < 3; i++) {
++        colorPerm[i] = (uint8_t)channelIndex(order[i]);
++        colorOrder[i] = (char)toupper((unsigned char)order[i]);
++    }
++    colorOrder[3] = '\0';
++    unlock();
++    return true;
++}
++
++const char* LedController::getColorOrder() const {
++    return colorOrder;
++}
++
++// --- LED rail power gating ---------------------------------------------------
++
++void LedController::setRailIdleTimeoutMs(uint32_t idleTimeoutMs) {
++    railIdleTimeoutMs = idleTimeoutMs;
++}
++
++uint32_t LedController::getRailIdleTimeoutMs() const {
++    return railIdleTimeoutMs;
++}
++
++bool LedController::isRailOn() const {
++    return railOn;
++}
++
++void LedController::loop() {
++#ifdef LED_POWER_ENABLE_PIN
++    if (!initialized || railIdleTimeoutMs == 0 || !railOn || frameLit) {
++        return;
++    }
++    if (millis() - darkSinceMs >= railIdleTimeoutMs) {
++        lock();
++        // Re-check under the lock: a frame may have arrived meanwhile.
++        if (!frameLit && railOn) {
++            setRail(false);
++        }
++        unlock();
++    }
++#endif
++}
+diff --git a/embedded/libs/led-controller/src/led_controller.h b/embedded/libs/led-controller/src/led_controller.h
+index 98bf39045f..4a67d589f7 100644
+--- a/embedded/libs/led-controller/src/led_controller.h
++++ b/embedded/libs/led-controller/src/led_controller.h
+@@ -42,6 +42,12 @@
+ 
+ #define MAX_LEDS 500
+ 
++// Time to let pixel ICs power up after the gated V+ rail is switched back on,
++// before the first data frame is clocked out.
++#ifndef LED_RAIL_SETTLE_MS
++#define LED_RAIL_SETTLE_MS 30
++#endif
++
+ /**
+  * LED command structure matching GraphQL LedCommand type.
+  *
+@@ -65,6 +71,24 @@ struct LedCommand {
+ };
+ #endif
+ 
++/**
++ * Simple per-pixel current model for the optional power limiter.
++ *
++ * FastLED's built-in limiter (setMaxPowerInVoltsAndMilliamps) hardcodes 5V
++ * WS2812 per-channel constants, which under-estimates 12V WS2811 pixels by
++ * roughly 2-3x. This model uses supply-rail currents measured (or taken from
++ * the pixel datasheet) for the actual string instead.
++ *
++ * All currents are at the LED supply rail. limitMilliamps == 0 disables the
++ * limiter (the default, so other board variants keep their old behaviour).
++ */
++struct LedPowerModel {
++    uint16_t channelMilliamps[3];  // Full-on current of the R, G, B channel of one pixel
++    uint16_t idleMicroampsPerLed;  // Quiescent current of one dark pixel IC
++    uint16_t baseMilliamps;        // Controller (ESP32 + regulator) draw on the same rail
++    uint16_t limitMilliamps;       // Total budget; 0 = limiter disabled
++};
++
+ class LedController {
+   public:
+     LedController();
+@@ -80,6 +104,10 @@ class LedController {
+     void clear();
+     void show();
+ 
++    // Atomically replace the whole frame (clear + set + show) so that frames
++    // arriving from different tasks (BLE host task, web server) never mix.
++    void showFrame(const LedCommand* commands, int count);
++
+     void setBrightness(uint8_t brightness);
+     uint8_t getBrightness();
+ 
+@@ -88,11 +116,63 @@ class LedController {
+     // Run quick blink (for feedback)
+     void blink(uint8_t r, uint8_t g, uint8_t b, int count = 3, int delayMs = 100);
+ 
++    // --- Power limiting -----------------------------------------------------
++    void setPowerModel(const LedPowerModel& model);
++    const LedPowerModel& getPowerModel() const;
++    // Estimated rail current of the last shown frame, after limiting (mA).
++    uint32_t getLastEstimatedMilliamps() const;
++    // Brightness actually used for the last frame (<= getBrightness()).
++    uint8_t getLastAppliedBrightness() const;
++
++    // Estimated rail current (mA) for a frame at the given global brightness.
++    static uint32_t estimateMilliamps(const CRGB* frame, uint16_t count, uint8_t brightness,
++                                      const LedPowerModel& model);
++    // Highest brightness <= requested that keeps the estimate within budget.
++    static uint8_t limitBrightness(const CRGB* frame, uint16_t count, uint8_t requested,
++                                   const LedPowerModel& model);
++
++    // --- Runtime color order -------------------------------------------------
++    // Wire byte order of the pixels, as a permutation of "RGB" (RGB, RBG, GRB,
++    // GBR, BRG, BGR; case-insensitive). Returns false for invalid strings.
++    // Applied on top of the compile-time LED_COLOR_ORDER, so builds that want
++    // a runtime-selectable order register FastLED as RGB.
++    bool setColorOrder(const char* order);
++    const char* getColorOrder() const;
++    static bool isValidColorOrder(const char* order);
++
++    // --- LED rail power gating ----------------------------------------------
++    // Builds that define LED_POWER_ENABLE_PIN can drop the strip's V+ rail when
++    // the board has been dark for idleTimeoutMs (0 = keep the rail always on).
++    // The rail is re-enabled automatically before the next lit frame.
++    void setRailIdleTimeoutMs(uint32_t idleTimeoutMs);
++    uint32_t getRailIdleTimeoutMs() const;
++    bool isRailOn() const;
++    // Call from loop(); handles the idle rail timeout.
++    void loop();
++
+   private:
+-    CRGB leds[MAX_LEDS];
++    CRGB leds[MAX_LEDS];  // Logical frame (what callers set)
++    CRGB out[MAX_LEDS];   // Wire frame handed to FastLED (color-order permuted)
+     uint16_t numLeds;
+     uint8_t brightness;
+     bool initialized;
++
++    LedPowerModel powerModel;
++    uint32_t lastEstimatedMilliamps;
++    uint8_t lastAppliedBrightness;
++
++    uint8_t colorPerm[3];  // out.raw-order index -> source channel (0=R,1=G,2=B)
++    char colorOrder[4];
++
++    uint32_t railIdleTimeoutMs;
++    bool railOn;
++    bool frameLit;
++    unsigned long darkSinceMs;
++
++    void lock();
++    void unlock();
++    void showLocked();
++    void setRail(bool on);
+ };
+ 
+ extern LedController LEDs;
+diff --git a/embedded/libs/nordic-uart-ble/src/nordic_uart_ble.cpp b/embedded/libs/nordic-uart-ble/src/nordic_uart_ble.cpp
+index 744c2bc8dd..2f6f4ee700 100644
+--- a/embedded/libs/nordic-uart-ble/src/nordic_uart_ble.cpp
++++ b/embedded/libs/nordic-uart-ble/src/nordic_uart_ble.cpp
+@@ -216,19 +216,17 @@ void NordicUartBLE::onWrite(NimBLECharacteristic* characteristic, NimBLEConnInfo
+         // behaviour for a "clear board" command.)
+         const std::vector<LedCommand>& commands = protocol.getLedCommands();
+ 
+-        LEDs.clear();
++        LEDs.showFrame(commands.data(), commands.size());
+         if (commands.size() > 0) {
+-            LEDs.setLeds(commands.data(), commands.size());
+             Logger.logln("BLE: Updated %zu LEDs from Bluetooth", commands.size());
+         } else {
+             Logger.logln("BLE: Cleared board from Bluetooth");
+         }
+-        LEDs.show();
+ 
+-        // Forward to the backend only for non-empty climbs: the callback's job
+-        // is climb matching, and an empty clear-board frame has nothing to
+-        // match (the backend has no clear event to publish either).
+-        if (ledDataCallback && commands.size() > 0) {
++        // Forward every complete frame, including empty clear-board frames, so
++        // listeners can track "nothing on the wall". Consumers that only care
++        // about climbs (e.g. backend climb matching) skip count == 0 themselves.
++        if (ledDataCallback) {
+             ledDataCallback(commands.data(), commands.size(), protocol.getAngle());
+         }
+     }
+diff --git a/embedded/projects/board-controller/platformio.ini b/embedded/projects/board-controller/platformio.ini
+index a53d66a6ec..35ca790865 100644
+--- a/embedded/projects/board-controller/platformio.ini
++++ b/embedded/projects/board-controller/platformio.ini
+@@ -308,3 +308,43 @@ build_flags =
+     ; red/green swapped. Override to GRB if a different string needs it.
+     -D LED_COLOR_ORDER=RGB
+     -D FIRMWARE_BUILD_ENV=\"gledopto-c015\"
++
++; ============================================
++; GLEDOPTO GL-C-016WL-D on a Tension Board 2 10x8 home wall
++; (classic ESP32, 4MB, USB-C download port, 12V WS2811 12mm bullet pixels).
++; Standalone controller for the official Tension app over BLE plus a local
++; web app over WiFi (see src/tb2/tb2_extras.h). Settings page: http://<ip>/tb2
++; ============================================
++[env:gledopto-c016-tb2]
++board = esp32dev
++board_build.mcu = esp32
++board_build.f_cpu = 240000000L
++board_build.partitions = min_spiffs.csv
++
++build_flags =
++    ${env.build_flags}
++    ; Primary output group "V+ | IO16 | GND". The second group (IO2) is only
++    ; used as a V+/GND power-injection feed.
++    -D GLEDOPTO_LED_PIN=16
++    ; GL-C-016WL-D switches its output V+ terminal through an active-LOW relay
++    ; on GPIO12 (factory WLED cfg.json: {"relay":{"pin":12,"rev":true}} ->
++    ; LOW = 12V ON, HIGH = 0V OFF). GPIO12 is a strapping pin; it is only
++    ; driven after boot.
++    -D LED_POWER_ENABLE_PIN=12
++    -D LED_POWER_ENABLE_ACTIVE_LOW=1
++    -D LED_CHIPSET=WS2811
++    ; Register as RGB; the real wire order is picked at runtime on /tb2.
++    -D LED_COLOR_ORDER=RGB
++    -D NUM_LEDS=305
++    -D DEFAULT_BRIGHTNESS=255
++    -D BLE_DEVICE_NAME=\"Tension\ Board#000001@3\"
++    ; Advertise to the Tension app at boot, with or without WiFi.
++    -D BLE_START_AT_BOOT=1
++    -D ENABLE_TB2_EXTRAS=1
++    ; 12V power model defaults (editable on /tb2): 2.5A budget on a 3A adapter.
++    -D TB2_POWER_LIMIT_MA=2500
++    -D TB2_CHANNEL_MA=18
++    -D TB2_IDLE_UA_PER_LED=1200
++    -D TB2_BASE_MA=100
++    -D TB2_RAIL_IDLE_S=600
++    -D FIRMWARE_BUILD_ENV=\"gledopto-c016-tb2\"
+diff --git a/embedded/projects/board-controller/src/config/board_config.h b/embedded/projects/board-controller/src/config/board_config.h
+index 8a0e552f67..b2233e9e27 100644
+--- a/embedded/projects/board-controller/src/config/board_config.h
++++ b/embedded/projects/board-controller/src/config/board_config.h
+@@ -18,8 +18,10 @@
+ #define NUM_LEDS 200
+ #endif
+ 
+-// Default brightness (0-255)
++// Default brightness (0-255). Override per variant with -D DEFAULT_BRIGHTNESS=<n>.
++#ifndef DEFAULT_BRIGHTNESS
+ #define DEFAULT_BRIGHTNESS 128
++#endif
+ 
+ // Button configuration (T-Display-S3 built-in buttons)
+ // Waveshare uses touch instead of physical buttons, and GPIO14 is an RGB data pin
+@@ -31,7 +33,10 @@
+ // BLE configuration
+ // Match the Aurora/Kilter board name format so the official app discovers this
+ // debug controller as a test board.
++// Override per variant with -D BLE_DEVICE_NAME=\"...\".
++#ifndef BLE_DEVICE_NAME
+ #define BLE_DEVICE_NAME "Kilter Board#123456@3"
++#endif
+ 
+ // Backend configuration (defaults)
+ #define DEFAULT_BACKEND_HOST "ws.boardsesh.com"
+diff --git a/embedded/projects/board-controller/src/main.cpp b/embedded/projects/board-controller/src/main.cpp
+index 62ef99157a..3f83f0c08f 100644
+--- a/embedded/projects/board-controller/src/main.cpp
++++ b/embedded/projects/board-controller/src/main.cpp
+@@ -43,6 +43,10 @@
+ #include "config/board_config.h"
+ #include "config/led_placement_map.h"
+ 
++#ifdef ENABLE_TB2_EXTRAS
++#include "tb2/tb2_extras.h"
++#endif
++
+ String getConfigStringOrDefault(const char* key, const char* defaultValue);
+ 
+ // State
+@@ -523,6 +527,10 @@ void setup() {
+     Logger.logln("Initializing LEDs on pin %d...", LED_DATA_PIN);
+     LEDs.begin(NUM_LEDS);
+     LEDs.setBrightness(Config.getInt("brightness", DEFAULT_BRIGHTNESS));
++#ifdef ENABLE_TB2_EXTRAS
++    // Color order, 12V power model and rail auto-off, before the first frame.
++    Tb2Extras::configureLeds();
++#endif
+ 
+     // Startup animation (brief to confirm LEDs working)
+     startupAnimation();
+@@ -568,6 +576,16 @@ void setup() {
+     WebConfig.setStatusProvider(fillWebStatus);
+     WebConfig.begin();
+ 
++#ifdef ENABLE_TB2_EXTRAS
++    // /tb2 settings page, /api/leds, and the BLE -> home server webhook.
++    Tb2Extras::begin();
++#endif
++
++#ifdef BLE_START_AT_BOOT
++    // Advertise to the official app immediately, with or without WiFi.
++    initializeBLE();
++#endif
++
+ #ifdef ENABLE_WAVESHARE_AMOLED_DISPLAY
+     // The portable preview board accepts climbs locally without WiFi setup.
+     initializeBLE();
+@@ -631,6 +649,9 @@ void loop() {
+     // Process web server
+     WebConfig.loop();
+ 
++    // LED rail idle timeout (no-op unless configured)
++    LEDs.loop();
++
+ #if defined(ENABLE_WAVESHARE_AMOLED_DISPLAY) && defined(ENABLE_BOARD_IMAGE)
+     processPendingBlePreview();
+ #endif
+@@ -983,6 +1004,16 @@ void onBLELedData(const LedCommand* commands, int count, int angle) {
+     queueBlePreviewPayload(commands, count, angle);
+ #endif
+ 
++#ifdef ENABLE_TB2_EXTRAS
++    // Local webhook to the home server (also fires for empty clear frames).
++    Tb2Extras::onBleFrame(commands, count, angle);
++#endif
++
++    // Empty clear-board frames have nothing to match on the backend.
++    if (count <= 0) {
++        return;
++    }
++
+     // Forward to backend via WebSocket to match climb
+     if (GraphQL.isSubscribed()) {
+         GraphQL.sendLedPositions(commands, count, angle);
+diff --git a/embedded/projects/board-controller/src/tb2/tb2_extras.cpp b/embedded/projects/board-controller/src/tb2/tb2_extras.cpp
+new file mode 100644
+index 0000000000..184e6f45f3
+--- /dev/null
++++ b/embedded/projects/board-controller/src/tb2/tb2_extras.cpp
+@@ -0,0 +1,470 @@
++#include "tb2_extras.h"
++
++#include <ArduinoJson.h>
++#include <HTTPClient.h>
++#include <WiFi.h>
++#include <config_manager.h>
++#include <esp_web_server.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/semphr.h>
++#include <freertos/task.h>
++#include <log_buffer.h>
++
++namespace Tb2Extras {
++
++namespace {
++
++// NVS keys (max 15 chars).
++constexpr const char* KEY_ORDER = "tb2_order";
++constexpr const char* KEY_HOOK = "tb2_hook";
++constexpr const char* KEY_LIMIT = "tb2_lim_ma";
++constexpr const char* KEY_CH_R = "tb2_ch_r";
++constexpr const char* KEY_CH_G = "tb2_ch_g";
++constexpr const char* KEY_CH_B = "tb2_ch_b";
++constexpr const char* KEY_IDLE = "tb2_idle_ua";
++constexpr const char* KEY_BASE = "tb2_base_ma";
++constexpr const char* KEY_RAIL = "tb2_rail_s";
++
++constexpr uint32_t WEBHOOK_TIMEOUT_MS = 2000;
++
++// Last frame shown from any source, and the pending webhook frame.
++struct Frame {
++    uint32_t seq;
++    int angle;
++    int count;
++    LedCommand cmds[MAX_LEDS];
++};
++
++SemaphoreHandle_t g_mutex = nullptr;
++TaskHandle_t g_webhookTask = nullptr;
++Frame g_lastFrame = {};           // guarded by g_mutex
++const char* g_lastSource = "none";  // guarded by g_mutex
++Frame g_pendingHook = {};         // guarded by g_mutex
++Frame g_sendingHook = {};         // webhook task only
++String g_webhookUrl;              // guarded by g_mutex
++uint32_t g_bleSeq = 0;            // guarded by g_mutex
++int g_lastHookStatus = 0;         // HTTP status, <0 = error, 0 = none yet
++uint32_t g_lastHookSeq = 0;
++
++void lock() {
++    xSemaphoreTake(g_mutex, portMAX_DELAY);
++}
++void unlock() {
++    xSemaphoreGive(g_mutex);
++}
++
++void copyFrame(Frame& dst, const LedCommand* commands, int count, int angle, uint32_t seq) {
++    int n = count < 0 ? 0 : (count > MAX_LEDS ? MAX_LEDS : count);
++    if (n > 0) {
++        memcpy(dst.cmds, commands, n * sizeof(LedCommand));
++    }
++    dst.count = n;
++    dst.angle = angle;
++    dst.seq = seq;
++}
++
++void rememberFrame(const LedCommand* commands, int count, int angle, const char* source) {
++    lock();
++    copyFrame(g_lastFrame, commands, count, angle, g_lastFrame.seq + 1);
++    g_lastSource = source;
++    unlock();
++}
++
++LedPowerModel loadPowerModel() {
++    LedPowerModel m;
++    m.channelMilliamps[0] = Config.getInt(KEY_CH_R, TB2_CHANNEL_MA);
++    m.channelMilliamps[1] = Config.getInt(KEY_CH_G, TB2_CHANNEL_MA);
++    m.channelMilliamps[2] = Config.getInt(KEY_CH_B, TB2_CHANNEL_MA);
++    m.idleMicroampsPerLed = Config.getInt(KEY_IDLE, TB2_IDLE_UA_PER_LED);
++    m.baseMilliamps = Config.getInt(KEY_BASE, TB2_BASE_MA);
++    m.limitMilliamps = Config.getInt(KEY_LIMIT, TB2_POWER_LIMIT_MA);
++    return m;
++}
++
++void appendHolds(JsonArray holds, const Frame& f) {
++    for (int i = 0; i < f.count; i++) {
++        const LedCommand& c = f.cmds[i];
++        JsonObject h = holds.add<JsonObject>();
++        h["position"] = c.position;
++        h["role"] = roleForColor(c.r, c.g, c.b);
++        h["r"] = c.r;
++        h["g"] = c.g;
++        h["b"] = c.b;
++    }
++}
++
++// --- Webhook -----------------------------------------------------------------
++
++void webhookTask(void*) {
++    for (;;) {
++        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
++
++        String url;
++        lock();
++        g_sendingHook = g_pendingHook;  // latest frame wins
++        url = g_webhookUrl;
++        unlock();
++
++        if (url.length() == 0 || WiFi.status() != WL_CONNECTED) {
++            continue;
++        }
++
++        JsonDocument doc;
++        doc["source"] = "ble";
++        doc["event"] = g_sendingHook.count > 0 ? "climb" : "clear";
++        doc["seq"] = g_sendingHook.seq;
++        doc["angle"] = g_sendingHook.angle;
++        appendHolds(doc["holds"].to<JsonArray>(), g_sendingHook);
++        String body;
++        serializeJson(doc, body);
++
++        HTTPClient http;
++        http.setTimeout(WEBHOOK_TIMEOUT_MS);
++        http.setConnectTimeout(WEBHOOK_TIMEOUT_MS);
++        int status = -1;
++        if (http.begin(url)) {
++            http.addHeader("Content-Type", "application/json");
++            status = http.POST(body);
++            http.end();
++        }
++        g_lastHookStatus = status;
++        g_lastHookSeq = g_sendingHook.seq;
++        Logger.logln("TB2: webhook seq=%u holds=%d -> %d", g_sendingHook.seq, g_sendingHook.count, status);
++    }
++}
++
++// --- Web routes --------------------------------------------------------------
++
++void sendJson(WebServer& server, int code, JsonDocument& doc) {
++    String body;
++    serializeJson(doc, body);
++    server.send(code, "application/json", body);
++}
++
++void sendError(WebServer& server, int code, const char* message) {
++    JsonDocument doc;
++    doc["error"] = message;
++    sendJson(server, code, doc);
++}
++
++void handlePreflight(WebServer& server) {
++    // Chrome's Private Network Access preflight for public -> LAN requests.
++    server.sendHeader("Access-Control-Allow-Private-Network", "true");
++    server.sendHeader("Access-Control-Max-Age", "600");
++    server.send(204);
++}
++
++void fillSettings(JsonDocument& doc) {
++    const LedPowerModel& m = LEDs.getPowerModel();
++    doc["color_order"] = LEDs.getColorOrder();
++    doc["brightness"] = LEDs.getBrightness();
++    doc["power_limit_ma"] = m.limitMilliamps;
++    doc["channel_ma_r"] = m.channelMilliamps[0];
++    doc["channel_ma_g"] = m.channelMilliamps[1];
++    doc["channel_ma_b"] = m.channelMilliamps[2];
++    doc["idle_ua_per_led"] = m.idleMicroampsPerLed;
++    doc["base_ma"] = m.baseMilliamps;
++    doc["rail_idle_s"] = LEDs.getRailIdleTimeoutMs() / 1000;
++    lock();
++    doc["webhook_url"] = g_webhookUrl;
++    unlock();
++}
++
++template <typename T>
++void fillStatus(T doc) {
++    doc["num_leds"] = LEDs.getNumLeds();
++    doc["estimated_ma"] = LEDs.getLastEstimatedMilliamps();
++    doc["applied_brightness"] = LEDs.getLastAppliedBrightness();
++    doc["rail_on"] = LEDs.isRailOn();
++    doc["wifi_ip"] = WiFi.localIP().toString();
++    doc["webhook_last_status"] = g_lastHookStatus;
++    doc["webhook_last_seq"] = g_lastHookSeq;
++    lock();
++    doc["last_source"] = g_lastSource;
++    doc["last_count"] = g_lastFrame.count;
++    doc["ble_seq"] = g_bleSeq;
++    unlock();
++}
++
++void handleGetSettings(WebServer& server) {
++    JsonDocument doc;
++    fillSettings(doc);
++    fillStatus(doc["status"].to<JsonObject>());
++    sendJson(server, 200, doc);
++}
++
++bool readU16(JsonDocument& doc, const char* field, uint16_t maxValue, uint16_t& out) {
++    if (!doc[field].is<int>()) {
++        return false;
++    }
++    int v = doc[field].as<int>();
++    if (v < 0 || v > maxValue) {
++        return false;
++    }
++    out = (uint16_t)v;
++    return true;
++}
++
++void handleSetSettings(WebServer& server) {
++    JsonDocument doc;
++    if (!server.hasArg("plain") || deserializeJson(doc, server.arg("plain"))) {
++        sendError(server, 400, "Invalid JSON");
++        return;
++    }
++
++    if (doc["color_order"].is<const char*>()) {
++        const char* order = doc["color_order"];
++        if (!LEDs.setColorOrder(order)) {
++            sendError(server, 400, "color_order must be a permutation of RGB");
++            return;
++        }
++        Config.setString(KEY_ORDER, LEDs.getColorOrder());
++    }
++    if (doc["brightness"].is<int>()) {
++        int b = constrain(doc["brightness"].as<int>(), 0, 255);
++        LEDs.setBrightness(b);
++        Config.setInt("brightness", b);
++    }
++
++    LedPowerModel m = LEDs.getPowerModel();
++    uint16_t v;
++    if (readU16(doc, "power_limit_ma", 20000, v)) Config.setInt(KEY_LIMIT, m.limitMilliamps = v);
++    if (readU16(doc, "channel_ma_r", 100, v)) Config.setInt(KEY_CH_R, m.channelMilliamps[0] = v);
++    if (readU16(doc, "channel_ma_g", 100, v)) Config.setInt(KEY_CH_G, m.channelMilliamps[1] = v);
++    if (readU16(doc, "channel_ma_b", 100, v)) Config.setInt(KEY_CH_B, m.channelMilliamps[2] = v);
++    if (readU16(doc, "idle_ua_per_led", 20000, v)) Config.setInt(KEY_IDLE, m.idleMicroampsPerLed = v);
++    if (readU16(doc, "base_ma", 2000, v)) Config.setInt(KEY_BASE, m.baseMilliamps = v);
++    LEDs.setPowerModel(m);
++
++    if (doc["rail_idle_s"].is<int>()) {
++        int s = constrain(doc["rail_idle_s"].as<int>(), 0, 86400);
++        Config.setInt(KEY_RAIL, s);
++        LEDs.setRailIdleTimeoutMs((uint32_t)s * 1000);
++    }
++    if (doc["webhook_url"].is<const char*>()) {
++        String url = doc["webhook_url"].as<const char*>();
++        url.trim();
++        if (url.length() > 0 && !url.startsWith("http://")) {
++            sendError(server, 400, "webhook_url must start with http://");
++            return;
++        }
++        Config.setString(KEY_HOOK, url);
++        lock();
++        g_webhookUrl = url;
++        unlock();
++    }
++
++    LEDs.show();  // re-render with the new order / limits
++    JsonDocument resp;
++    fillSettings(resp);
++    sendJson(server, 200, resp);
++}
++
++// Parse one hold: {"position":n, "role":5..8} | {"position":n,"r":..,"g":..,"b":..}
++// | {"position":n,"color":"#RRGGBB"}.
++bool parseHold(JsonObject h, LedCommand& out) {
++    if (!h["position"].is<int>()) {
++        return false;
++    }
++    out.position = h["position"].as<int>();
++    if (out.position < 0 || out.position >= LEDs.getNumLeds()) {
++        return false;
++    }
++    if (h["role"].is<int>()) {
++        return colorForRole(h["role"].as<int>(), out.r, out.g, out.b);
++    }
++    if (h["color"].is<const char*>()) {
++        const char* hex = h["color"];
++        if (hex[0] == '#') hex++;
++        if (strlen(hex) != 6) return false;
++        uint32_t v = strtoul(hex, nullptr, 16);
++        out.r = (v >> 16) & 0xFF;
++        out.g = (v >> 8) & 0xFF;
++        out.b = v & 0xFF;
++        return true;
++    }
++    out.r = constrain(h["r"] | 0, 0, 255);
++    out.g = constrain(h["g"] | 0, 0, 255);
++    out.b = constrain(h["b"] | 0, 0, 255);
++    return true;
++}
++
++LedCommand g_webCommands[MAX_LEDS];  // loop task only
++
++void handlePostLeds(WebServer& server) {
++    JsonDocument doc;
++    if (!server.hasArg("plain") || deserializeJson(doc, server.arg("plain"))) {
++        sendError(server, 400, "Invalid JSON");
++        return;
++    }
++    JsonArray holds = doc["holds"].is<JsonArray>() ? doc["holds"].as<JsonArray>() : doc["leds"].as<JsonArray>();
++    int count = 0;
++    if (!holds.isNull()) {
++        for (JsonObject h : holds) {
++            if (count >= MAX_LEDS) break;
++            if (!parseHold(h, g_webCommands[count])) {
++                sendError(server, 400, "Each hold needs a valid position and role 5..8, color or r/g/b");
++                return;
++            }
++            count++;
++        }
++    }
++    if (doc["brightness"].is<int>()) {
++        LEDs.setBrightness(constrain(doc["brightness"].as<int>(), 0, 255));
++    }
++    LEDs.showFrame(g_webCommands, count);
++    rememberFrame(g_webCommands, count, 0, "web");
++
++    JsonDocument resp;
++    resp["ok"] = true;
++    resp["count"] = count;
++    resp["estimated_ma"] = LEDs.getLastEstimatedMilliamps();
++    resp["applied_brightness"] = LEDs.getLastAppliedBrightness();
++    sendJson(server, 200, resp);
++}
++
++void handleGetLeds(WebServer& server) {
++    JsonDocument doc;
++    lock();
++    doc["source"] = g_lastSource;
++    doc["seq"] = g_lastFrame.seq;
++    appendHolds(doc["holds"].to<JsonArray>(), g_lastFrame);
++    unlock();
++    sendJson(server, 200, doc);
++}
++
++void handleGetStatus(WebServer& server) {
++    JsonDocument doc;
++    fillStatus(doc.to<JsonObject>());
++    sendJson(server, 200, doc);
++}
++
++const char TB2_PAGE[] PROGMEM = R"rawliteral(<!DOCTYPE html>
++<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
++<title>TB2 LEDs</title>
++<style>
++body{font-family:system-ui,sans-serif;background:#111;color:#eee;max-width:560px;margin:0 auto;padding:16px}
++h2{margin-top:28px;font-size:1.05em;color:#9cf}label{display:block;margin:10px 0 4px}
++input,select{width:100%;padding:8px;background:#222;color:#eee;border:1px solid #444;border-radius:6px;box-sizing:border-box}
++.row{display:flex;gap:8px}.row>*{flex:1}button{padding:10px;margin:4px 0;border:0;border-radius:6px;background:#2a6;color:#fff;font-weight:600;width:100%}
++button.alt{background:#345}small{color:#999}pre{background:#1a1a1a;padding:8px;border-radius:6px;font-size:12px;white-space:pre-wrap}
++</style></head><body>
++<h1>TB2 LEDs</h1>
++<h2>Bench test</h2>
++<button onclick="test('rgb')">LED 0 / 1 / 2 = Red / Green / Blue</button>
++<small>If LED 0 isn't red, LED 1 green and LED 2 blue, change Color order below until it is.</small>
++<button onclick="test('roles')">LED 0..3 = Start / Hand / Finish / Foot</button>
++<div class="row"><input id="one" type="number" min="0" value="0"><button class="alt" onclick="test('one')">Light only this LED</button></div>
++<button class="alt" onclick="test('off')">All off</button>
++<h2>Pixels</h2>
++<label>Color order (wire byte order)</label>
++<select id="color_order"><option>RGB</option><option>RBG</option><option>GRB</option><option>GBR</option><option>BRG</option><option>BGR</option></select>
++<label>Brightness (0-255)</label><input id="brightness" type="number" min="0" max="255">
++<h2>Power limit (12V input)</h2>
++<label>Budget, mA <small>(keep under the adapter rating)</small></label><input id="power_limit_ma" type="number">
++<label>Full-on current per channel, mA (R / G / B)</label>
++<div class="row"><input id="channel_ma_r" type="number"><input id="channel_ma_g" type="number"><input id="channel_ma_b" type="number"></div>
++<div class="row"><div><label>Idle per pixel, µA</label><input id="idle_ua_per_led" type="number"></div>
++<div><label>Controller, mA</label><input id="base_ma" type="number"></div></div>
++<label>Turn pixel power off after N seconds dark <small>(0 = never)</small></label><input id="rail_idle_s" type="number">
++<h2>Home server</h2>
++<label>Webhook URL <small>(http://&lt;n100-ip&gt;:8000/api/ble/climb, blank = off)</small></label><input id="webhook_url">
++<button onclick="save()">Save</button>
++<h2>Status</h2><pre id="status">…</pre>
++<script>
++const F=['color_order','brightness','power_limit_ma','channel_ma_r','channel_ma_g','channel_ma_b','idle_ua_per_led','base_ma','rail_idle_s','webhook_url'];
++async function load(){const s=await (await fetch('/api/tb2/settings')).json();F.forEach(k=>document.getElementById(k).value=s[k]);}
++async function save(){const b={};F.forEach(k=>{const v=document.getElementById(k).value;b[k]=(k=='color_order'||k=='webhook_url')?v:parseInt(v);});
++const r=await fetch('/api/tb2/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
++alert(r.ok?'Saved':'Error: '+(await r.text()));load();}
++async function leds(h){await fetch('/api/leds',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({holds:h})});}
++function test(t){if(t=='rgb')leds([{position:0,color:'#FF0000'},{position:1,color:'#00FF00'},{position:2,color:'#0000FF'}]);
++if(t=='roles')leds([5,6,7,8].map((r,i)=>({position:i,role:r})));
++if(t=='one')leds([{position:parseInt(document.getElementById('one').value),color:'#FFFFFF'}]);
++if(t=='off')leds([]);}
++async function status(){try{document.getElementById('status').textContent=JSON.stringify(await (await fetch('/api/tb2/status')).json(),null,1);}catch(e){}}
++load();status();setInterval(status,2000);
++</script></body></html>)rawliteral";
++
++void handlePage(WebServer& server) {
++    server.send_P(200, "text/html", TB2_PAGE);
++}
++
++}  // namespace
++
++uint8_t roleForColor(uint8_t r, uint8_t g, uint8_t b) {
++    const bool R = r >= 128, G = g >= 128, B = b >= 128;
++    if (!R && G && !B) return TB2_ROLE_START;
++    if (!R && !G && B) return TB2_ROLE_HAND;
++    if (R && !G && !B) return TB2_ROLE_FINISH;
++    if (R && !G && B) return TB2_ROLE_FOOT;
++    return TB2_ROLE_NONE;
++}
++
++bool colorForRole(uint8_t role, uint8_t& r, uint8_t& g, uint8_t& b) {
++    switch (role) {
++        case TB2_ROLE_START:
++            r = 0, g = 255, b = 0;
++            return true;
++        case TB2_ROLE_HAND:
++            r = 0, g = 0, b = 255;
++            return true;
++        case TB2_ROLE_FINISH:
++            r = 255, g = 0, b = 0;
++            return true;
++        case TB2_ROLE_FOOT:
++            r = 255, g = 0, b = 255;
++            return true;
++        default:
++            return false;
++    }
++}
++
++void configureLeds() {
++    String order = Config.getString(KEY_ORDER, TB2_DEFAULT_COLOR_ORDER);
++    if (!LEDs.setColorOrder(order.c_str())) {
++        LEDs.setColorOrder(TB2_DEFAULT_COLOR_ORDER);
++    }
++    LEDs.setPowerModel(loadPowerModel());
++    LEDs.setRailIdleTimeoutMs((uint32_t)Config.getInt(KEY_RAIL, TB2_RAIL_IDLE_S) * 1000);
++    Logger.logln("TB2: color order %s, power limit %u mA", LEDs.getColorOrder(), LEDs.getPowerModel().limitMilliamps);
++}
++
++void begin() {
++    if (!g_mutex) {
++        g_mutex = xSemaphoreCreateMutex();
++    }
++    g_webhookUrl = Config.getString(KEY_HOOK, "");
++
++    WebConfig.on("/tb2", HTTP_GET, handlePage);
++    WebConfig.on("/api/tb2/settings", HTTP_GET, handleGetSettings);
++    WebConfig.on("/api/tb2/settings", HTTP_POST, handleSetSettings);
++    WebConfig.on("/api/tb2/settings", HTTP_OPTIONS, handlePreflight);
++    WebConfig.on("/api/tb2/status", HTTP_GET, handleGetStatus);
++    WebConfig.on("/api/leds", HTTP_GET, handleGetLeds);
++    WebConfig.on("/api/leds", HTTP_POST, handlePostLeds);
++    WebConfig.on("/api/leds", HTTP_OPTIONS, handlePreflight);
++
++    if (!g_webhookTask) {
++        xTaskCreate(webhookTask, "tb2_webhook", 8192, nullptr, 1, &g_webhookTask);
++    }
++    Logger.logln("TB2: extras ready (/tb2, /api/leds), webhook %s",
++                 g_webhookUrl.length() ? g_webhookUrl.c_str() : "off");
++}
++
++void onBleFrame(const LedCommand* commands, int count, int angle) {
++    if (!g_mutex) {
++        return;  // begin() not called yet
++    }
++    lock();
++    copyFrame(g_lastFrame, commands, count, angle, g_lastFrame.seq + 1);
++    g_lastSource = "ble";
++    g_bleSeq++;
++    copyFrame(g_pendingHook, commands, count, angle, g_bleSeq);
++    unlock();
++    if (g_webhookTask) {
++        xTaskNotifyGive(g_webhookTask);
++    }
++}
++
++}  // namespace Tb2Extras
+diff --git a/embedded/projects/board-controller/src/tb2/tb2_extras.h b/embedded/projects/board-controller/src/tb2/tb2_extras.h
+new file mode 100644
+index 0000000000..442717f6e0
+--- /dev/null
++++ b/embedded/projects/board-controller/src/tb2/tb2_extras.h
+@@ -0,0 +1,67 @@
++#ifndef TB2_EXTRAS_H
++#define TB2_EXTRAS_H
++
++// Tension Board 2 home-wall extras for the board controller:
++//   * runtime LED settings (color order, 12V power model, rail auto-off)
++//   * /tb2 settings + bench-test page
++//   * POST /api/leds   - light holds from a local web app over WiFi
++//   * BLE -> home-server webhook (every climb / clear sent by the official app)
++//
++// Compiled only when ENABLE_TB2_EXTRAS is defined (gledopto-c016-tb2 env).
++
++#include <Arduino.h>
++#include <led_controller.h>
++
++// --- Build-time defaults (all overridable at runtime from /tb2) -------------
++
++// Total current budget at the 12V input, mA. Keep below the PSU rating.
++#ifndef TB2_POWER_LIMIT_MA
++#define TB2_POWER_LIMIT_MA 2500
++#endif
++// Full-on current of one channel of one 12V WS2811 bullet pixel, mA.
++// 18 mA is a conservative datasheet value; measure and adjust from /tb2.
++#ifndef TB2_CHANNEL_MA
++#define TB2_CHANNEL_MA 18
++#endif
++// Quiescent current of one dark 12V WS2811 pixel, uA.
++#ifndef TB2_IDLE_UA_PER_LED
++#define TB2_IDLE_UA_PER_LED 1200
++#endif
++// ESP32 + regulator draw on the 12V rail, mA.
++#ifndef TB2_BASE_MA
++#define TB2_BASE_MA 100
++#endif
++// Drop the pixel V+ rail after this many seconds with nothing lit (0 = never).
++#ifndef TB2_RAIL_IDLE_S
++#define TB2_RAIL_IDLE_S 600
++#endif
++// Wire byte order of the pixels (permutation of RGB).
++#ifndef TB2_DEFAULT_COLOR_ORDER
++#define TB2_DEFAULT_COLOR_ORDER "RGB"
++#endif
++
++namespace Tb2Extras {
++
++// TB2 placement roles as used by the Tension app / Aurora database.
++constexpr uint8_t TB2_ROLE_NONE = 0;
++constexpr uint8_t TB2_ROLE_START = 5;   // green
++constexpr uint8_t TB2_ROLE_HAND = 6;    // blue
++constexpr uint8_t TB2_ROLE_FINISH = 7;  // red
++constexpr uint8_t TB2_ROLE_FOOT = 8;    // magenta
++
++// Decode the role from a hold color (after Aurora's 3-bit color quantization).
++uint8_t roleForColor(uint8_t r, uint8_t g, uint8_t b);
++// Color used to light a role. Returns false for unknown roles.
++bool colorForRole(uint8_t role, uint8_t& r, uint8_t& g, uint8_t& b);
++
++// Apply saved LED settings (call right after LEDs.begin()).
++void configureLeds();
++// Register web routes and start the webhook task (call after WebConfig.begin()).
++void begin();
++// Called for every complete BLE frame from the official app, including empty
++// "clear board" frames. Never blocks on the network.
++void onBleFrame(const LedCommand* commands, int count, int angle);
++
++}  // namespace Tb2Extras
++
++#endif
+diff --git a/embedded/test/test_led_controller/test_led_controller.cpp b/embedded/test/test_led_controller/test_led_controller.cpp
+index 4d4e09a4aa..566a131000 100644
+--- a/embedded/test/test_led_controller/test_led_controller.cpp
++++ b/embedded/test/test_led_controller/test_led_controller.cpp
+@@ -282,6 +282,121 @@ void test_led_command_struct(void) {
+ // Main
+ // =============================================================================
+ 
++
++// =============================================================================
++// Power Limiter Tests (12V model)
++// =============================================================================
++
++static LedPowerModel tb2Model() {
++    // 18 mA per channel, 1.2 mA idle per pixel, 100 mA controller, 2.5A budget.
++    return LedPowerModel{{18, 18, 18}, 1200, 100, 2500};
++}
++
++void test_estimate_dark_frame_is_idle_plus_base(void) {
++    CRGB frame[305];
++    // 305 x 1.2 mA = 366 mA + 100 mA controller
++    TEST_ASSERT_EQUAL_UINT32(466, LedController::estimateMilliamps(frame, 305, 255, tb2Model()));
++}
++
++void test_estimate_single_channel_holds(void) {
++    CRGB frame[305];
++    for (int i = 0; i < 25; i++) frame[i] = CRGB(0, 0, 255);  // 25 blue hand holds
++    // 466 + 25 x 18 = 916 mA
++    TEST_ASSERT_EQUAL_UINT32(916, LedController::estimateMilliamps(frame, 305, 255, tb2Model()));
++}
++
++void test_estimate_scales_with_brightness(void) {
++    CRGB frame[10];
++    for (int i = 0; i < 10; i++) frame[i] = CRGB(255, 0, 255);  // magenta = 2 channels
++    LedPowerModel m{{18, 18, 18}, 0, 0, 0};
++    TEST_ASSERT_EQUAL_UINT32(360, LedController::estimateMilliamps(frame, 10, 255, m));
++    // 360 x 128 / 255 = 180.7, rounded up (estimates err on the high side)
++    TEST_ASSERT_EQUAL_UINT32(181, LedController::estimateMilliamps(frame, 10, 128, m));
++}
++
++void test_limit_disabled_returns_requested(void) {
++    CRGB frame[305];
++    for (int i = 0; i < 305; i++) frame[i] = CRGB(255, 255, 255);
++    LedPowerModel m = tb2Model();
++    m.limitMilliamps = 0;
++    TEST_ASSERT_EQUAL_UINT8(255, LedController::limitBrightness(frame, 305, 255, m));
++}
++
++void test_limit_keeps_boulder_at_full_brightness(void) {
++    CRGB frame[305];
++    for (int i = 0; i < 25; i++) frame[i] = CRGB(0, 255, 0);
++    TEST_ASSERT_EQUAL_UINT8(255, LedController::limitBrightness(frame, 305, 255, tb2Model()));
++}
++
++void test_limit_throttles_full_wall_under_budget(void) {
++    CRGB frame[305];
++    for (int i = 0; i < 305; i++) frame[i] = CRGB(0, 0, 255);  // startup flash: ~5.9A unthrottled
++    LedPowerModel m = tb2Model();
++    uint8_t b = LedController::limitBrightness(frame, 305, 255, m);
++    TEST_ASSERT_TRUE(b < 255);
++    TEST_ASSERT_TRUE(LedController::estimateMilliamps(frame, 305, b, m) <= m.limitMilliamps);
++    // ...and it's the highest brightness that fits
++    TEST_ASSERT_TRUE(LedController::estimateMilliamps(frame, 305, b + 1, m) > m.limitMilliamps);
++}
++
++void test_show_records_applied_brightness(void) {
++    controller->begin(305);
++    controller->setBrightness(255);
++    controller->setPowerModel(tb2Model());
++    for (int i = 0; i < 305; i++) controller->setLed(i, 255, 255, 255);
++    controller->show();
++    TEST_ASSERT_TRUE(controller->getLastAppliedBrightness() < 255);
++    TEST_ASSERT_TRUE(controller->getLastEstimatedMilliamps() <= 2500);
++    // Global brightness setting itself is unchanged
++    TEST_ASSERT_EQUAL(255, controller->getBrightness());
++}
++
++// =============================================================================
++// Runtime Color Order Tests
++// =============================================================================
++
++void test_color_order_validation(void) {
++    TEST_ASSERT_TRUE(LedController::isValidColorOrder("RGB"));
++    TEST_ASSERT_TRUE(LedController::isValidColorOrder("bgr"));
++    TEST_ASSERT_FALSE(LedController::isValidColorOrder("RRB"));
++    TEST_ASSERT_FALSE(LedController::isValidColorOrder("RG"));
++    TEST_ASSERT_FALSE(LedController::isValidColorOrder("RGBW"));
++    TEST_ASSERT_FALSE(LedController::isValidColorOrder(nullptr));
++}
++
++void test_color_order_permutes_wire_buffer(void) {
++    controller->begin(4);
++    TEST_ASSERT_TRUE(controller->setColorOrder("grb"));
++    TEST_ASSERT_EQUAL_STRING("GRB", controller->getColorOrder());
++    controller->setLed(0, 10, 20, 30);
++    controller->show();
++    CRGB* wire = CFastLED::getLeds();
++    // Wire bytes go out as (G, R, B)
++    TEST_ASSERT_EQUAL_UINT8(20, wire[0].r);
++    TEST_ASSERT_EQUAL_UINT8(10, wire[0].g);
++    TEST_ASSERT_EQUAL_UINT8(30, wire[0].b);
++}
++
++void test_invalid_color_order_keeps_previous(void) {
++    controller->begin(4);
++    controller->setColorOrder("BRG");
++    TEST_ASSERT_FALSE(controller->setColorOrder("XYZ"));
++    TEST_ASSERT_EQUAL_STRING("BRG", controller->getColorOrder());
++}
++
++void test_show_frame_replaces_previous_frame(void) {
++    controller->begin(10);
++    LedCommand a[] = {{1, 255, 0, 0}, {2, 255, 0, 0}};
++    controller->showFrame(a, 2);
++    LedCommand b[] = {{3, 0, 255, 0}};
++    controller->showFrame(b, 1);
++    CRGB* wire = CFastLED::getLeds();
++    TEST_ASSERT_TRUE(wire[1] == CRGB(0, 0, 0));
++    TEST_ASSERT_TRUE(wire[3] == CRGB(0, 255, 0));
++    controller->showFrame(nullptr, 0);
++    TEST_ASSERT_TRUE(wire[3] == CRGB(0, 0, 0));
++}
++
+ int main(int argc, char** argv) {
+     UNITY_BEGIN();
+ 
+@@ -329,5 +444,17 @@ int main(int argc, char** argv) {
+     RUN_TEST(test_crgb_color_values);
+     RUN_TEST(test_led_command_struct);
+ 
++    RUN_TEST(test_estimate_dark_frame_is_idle_plus_base);
++    RUN_TEST(test_estimate_single_channel_holds);
++    RUN_TEST(test_estimate_scales_with_brightness);
++    RUN_TEST(test_limit_disabled_returns_requested);
++    RUN_TEST(test_limit_keeps_boulder_at_full_brightness);
++    RUN_TEST(test_limit_throttles_full_wall_under_budget);
++    RUN_TEST(test_show_records_applied_brightness);
++    RUN_TEST(test_color_order_validation);
++    RUN_TEST(test_color_order_permutes_wire_buffer);
++    RUN_TEST(test_invalid_color_order_keeps_previous);
++    RUN_TEST(test_show_frame_replaces_previous_frame);
++
+     return UNITY_END();
+ }
+diff --git a/embedded/test/test_nordic_uart_ble/test_nordic_uart_ble.cpp b/embedded/test/test_nordic_uart_ble/test_nordic_uart_ble.cpp
+index df75f86278..403fa1f0ae 100644
+--- a/embedded/test/test_nordic_uart_ble/test_nordic_uart_ble.cpp
++++ b/embedded/test/test_nordic_uart_ble/test_nordic_uart_ble.cpp
+@@ -480,8 +480,10 @@ void test_empty_frame_clears_all_leds(void) {
+     rxChar->mockWrite(clearFrame.data(), clearFrame.size());
+ 
+     TEST_ASSERT_TRUE(strip[4] == CRGB(0, 0, 0));
+-    // The clear is not forwarded to the backend (only non-empty climbs are)
+-    TEST_ASSERT_EQUAL(1, ledDataCallbackCount);
++    // The clear is forwarded as an empty frame so listeners can track it;
++    // backend climb matching skips count == 0 in the callback.
++    TEST_ASSERT_EQUAL(2, ledDataCallbackCount);
++    TEST_ASSERT_EQUAL(0, lastLedCommands.size());
+ }
+ 
+ // =============================================================================
