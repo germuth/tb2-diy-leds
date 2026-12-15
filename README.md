@@ -5,6 +5,7 @@ A simple, plug-and-play guide to add behind-the-hold RGB LEDs to a home **Tensio
 - **No house wiring, no soldering, no glue:** Everything plugs together with snap connectors and runs off a regular low-voltage wall adapter (like a router power brick).
 - **Works natively with the official Tension Board 2 app (iOS & Android):** Connects over Bluetooth just like an official kit — with or without Wi-Fi.
 - **Works optionally with [TB2 Board Lab](https://github.com/germuth/tb2-board-lab):** A free local web app for multi-angle consensus grades, beta videos, desktop/phone wall lighting, fun test patterns, and automatic climb tracking.
+- **Need plans for the wall itself?** See our companion **[Freestanding 10×8 TB2 Home Wall Build Guide](https://github.com/germuth/tb2-home-wall)** (~$700 frame & plywood + interactive ceiling height calculator).
 - **Trivially expandable to any TB2 size (`10×8`, `12×8`, `10×12`, `12×12`) — Spray or Mirror:** Every board uses the same grid and wiring pattern; you just adjust the number of LEDs.
 - **Safe to leave plugged in 24/7:** Automatically cuts power to all LEDs 10 minutes after you clear the wall.
 - **Note on the clear hold caps:** To keep the build around ~$200, you'll want access to a **3D printer** (yours, a friend's, a local library/makerspace, or an online 3D-printing service like Craftcloud / PCBWay / JLCPCB where you upload our files and they mail them to you) — we printed ours for **~$5–$10 in plastic**, or you can buy the official caps from Tension Climbing for **an extra $300+**.
@@ -62,6 +63,8 @@ Ordering custom string lengths from Ray means **zero soldering** and puts all th
 ## 3D-Printed Light Caps & Extension Pipes
 
 Tension Board 2 holds have an open round hole in the center of each hold. The clear **Light Caps** press-fit into the front of every hold to block chalk and diffuse the LED light (and 5 extra-deep holds also take a short clear **Extension Pipe** from behind).
+
+![3D-printed clear PETG light caps with flexible slotted fins](docs/photo_3d_printed_caps.jpg)
 
 - **Don't own a 3D printer?** No problem! You have three easy options:
   1. Ask a friend with a printer or check your local public library / makerspace (we printed ours for **~$5–$10 in plastic** — ~190 g of filament, prints in a few hours).
@@ -197,6 +200,6 @@ Just adjust your Ray Wu string lengths, power supply size, and the LED count in 
 ## Safety, Credits & License
 
 - **Electrical safety:** Low-voltage `12V` DC DIY guide provided as-is. Always unplug power while wiring, verify polarity with a multimeter before powering on, and use a UL-listed `12V` power supply.
-- **Credits:** Firmware patches the open-source [Boardsesh](https://github.com/boardsesh/boardsesh) controller (Apache-2.0). Companion local web app: [TB2 Board Lab](https://github.com/germuth/tb2-board-lab) (MIT).
+- **Credits:** Firmware patches the open-source [Boardsesh](https://github.com/boardsesh/boardsesh) controller (Apache-2.0). Companion projects: [TB2 Home Wall Build Guide](https://github.com/germuth/tb2-home-wall) & [TB2 Board Lab](https://github.com/germuth/tb2-board-lab) (MIT).
 - **Disclaimer:** *Tension Board 2* is a trademark of Tension Climbing. This is an independent community DIY project and is not affiliated with or endorsed by Tension Climbing or Aurora Climbing.
 - **License:** Guide, diagrams, scripts, and 3D models are [MIT Licensed](LICENSE); firmware patch in `firmware/` is [Apache-2.0 Licensed](firmware/LICENSE-APACHE-2.0).
